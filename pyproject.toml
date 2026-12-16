@@ -1,0 +1,43 @@
+[project]
+name = "utm-moodle-watch"
+version = "0.2.0"
+description = "Read-only watcher for UTM eLearning (Moodle): Telegram alerts, organized downloads, MCP tools for AI agents. Never submits anything."
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Ding Zheng Yuan" }]
+requires-python = ">=3.11"
+dependencies = ["mcp>=2.3,<3"]
+keywords = ["moodle", "utm", "elearning", "telegram", "mcp"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Education",
+]
+
+[project.urls]
+Homepage = "https://github.com/dingzy53/utm-moodle-watch"
+Issues = "https://github.com/dingzy53/utm-moodle-watch/issues"
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+utm-moodle = "utm_moodle.cli:main"
+utm-moodle-mcp = "utm_moodle.mcp_server:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["utm_moodle"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle errors, import order, bugbear, pyupgrade
+select = ["F", "E", "I", "B", "UP"]
