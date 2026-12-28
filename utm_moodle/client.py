@@ -174,8 +174,14 @@ class MoodleClient:
     # ------------------------------------------------------------------ core
     def _transport(self, url: str, body: bytes) -> bytes:
         req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT})
-        with self._rest_opener.open(req, timeout=TIMEOUT) as resp:
-            return resp.read()
+        try:
+            with self._rest_opener.open(req, timeout=TIMEOUT) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 401:
+                raise AuthError("Moodle rejected the token (HTTP 401)", "invalidtoken") from None
+            raise OSError(f"Moodle request failed (HTTP {exc.code})") from None
 
     def _call(self, wsfunction: str, **params: Any) -> Any:
         if wsfunction not in ALLOWED:

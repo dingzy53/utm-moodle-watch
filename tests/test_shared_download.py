@@ -99,7 +99,7 @@ def test_never_send_a_short_over_limit_or_login_response(env):
     client.files["L1.pdf"] = (b"short", "application/pdf")
     assert attempt().failed
     client.files["L1.pdf"] = (b"x" * (1024 * 1024 + 1), "application/pdf")
-    assert "cap" in attempt().failed[0]["error"]
+    assert attempt().too_big
     client.files["L1.pdf"] = (b'{"exception":"bad","errorcode":"invalidtoken"}', "application/json")
     with pytest.raises(AuthError):
         attempt()
@@ -117,6 +117,34 @@ def test_token_cannot_escape_through_moodle_text_or_errors(env, monkeypatch):
     }).encode())
     with pytest.raises(AuthError) as error:
         client.site_info()
+    assert "SECRET-TOKEN" not in str(error.value)
+
+
+def test_invalid_token_json_is_not_a_course_file(env):
+    cfg, client, db = env
+    client.sections[0]["modules"][0]["contents"] = [file_entry("data.json", size=0)]
+    client.files["data.json"] = (b'{ "message":"bad token", "errorcode": "invalidtoken"}',
+                                 "application/json")
+    run_check(client, db, cfg)
+    with pytest.raises(AuthError):
+        download_files(client, db, cfg, select_files(db, BASE, everything=True),
+                       on_file=lambda _: pytest.fail("sent the error response"))
+    assert not list(cfg.download_path.rglob("*.json"))
+
+
+def test_rest_http_401_is_an_auth_failure_without_server_text(env, monkeypatch):
+    from urllib.error import HTTPError
+
+    from utm_moodle.client import MoodleClient
+
+    _, client, _ = env
+
+    def refused(*args, **kwargs):
+        raise HTTPError(BASE, 401, "SECRET-TOKEN", {}, io.BytesIO())
+
+    monkeypatch.setattr(client._rest_opener, "open", refused)
+    with pytest.raises(AuthError) as error:
+        MoodleClient._transport(client, BASE, b"")
     assert "SECRET-TOKEN" not in str(error.value)
 
 

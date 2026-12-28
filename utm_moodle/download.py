@@ -37,6 +37,10 @@ _BAD = {
 _BAD["legacy"] = _BAD["win32"]
 
 
+class _TooLarge(MoodleError):
+    """The actual stream exceeded the configured cap, regardless of metadata."""
+
+
 def _native() -> str:
     return sys.platform if sys.platform in ("win32", "darwin") else "linux"
 
@@ -246,6 +250,8 @@ def download_files(client: MoodleClient, conn: sqlite3.Connection, cfg: Config,
                 _download_one(client, conn, cfg, row, limit, info, res, on_file)
         except AuthError:
             raise
+        except _TooLarge:
+            res.too_big.append(info)
         except (MoodleError, OSError, HTTPException) as exc:
             error = str(exc) if isinstance(exc, MoodleError) else "file transfer or local save failed"
             res.failed.append({**info, "error": error})
@@ -308,9 +314,11 @@ def _fetch(client: MoodleClient, row: dict, root: Path, dest: Path | None,
                     raise MoodleError(f"{dest} already exists") from None
             if os.name == "posix":
                 os.unlink(tmp)  # don't leave a .part file during a long Telegram send
+                tmp = None
             yield file
     finally:
-        Path(tmp).unlink(missing_ok=True)
+        if tmp is not None:
+            Path(tmp).unlink(missing_ok=True)
 
 
 def _stream(client: MoodleClient, row: dict, file: BinaryIO, limit: int) -> None:
@@ -319,7 +327,8 @@ def _stream(client: MoodleClient, row: dict, file: BinaryIO, limit: int) -> None
     total = 0
     with resp:
         chunk = resp.read(64 * 1024)
-        if (("text/html" in ctype.lower() and not filename.endswith((".html", ".htm")))
+        if ((chunk.lstrip().startswith(b"{") and re.search(rb'"errorcode"\s*:\s*"invalidtoken"', chunk))
+                or ("text/html" in ctype.lower() and not filename.endswith((".html", ".htm")))
                 or (chunk.lstrip().startswith((b'{"error"', b'{"exception"', b'{"errorcode"'))
                     and not filename.endswith(".json"))):
             raise AuthError("Moodle returned an error page instead of the file "
@@ -327,7 +336,7 @@ def _stream(client: MoodleClient, row: dict, file: BinaryIO, limit: int) -> None
         while chunk:
             total += len(chunk)
             if limit and total > limit:
-                raise MoodleError("file is larger than the size cap")
+                raise _TooLarge("file is larger than the size cap")
             file.write(chunk)
             chunk = resp.read(1024 * 1024)
     expected = row["filesize"]
