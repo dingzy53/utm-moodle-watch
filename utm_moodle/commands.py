@@ -80,6 +80,8 @@ def acknowledge(bot: Bot, request: Request) -> None:
         bot.message("Checking Moodle…")
     elif request.name == "files":
         bot.message("Looking up files…")
+    elif request.name == "help":
+        bot.message(HELP)  # no need to wait behind a scan or a download
 
 
 def handle(bot: Bot, cfg: Config, client: MoodleClient, conn: sqlite3.Connection, request: Request) -> None:
@@ -94,8 +96,6 @@ def handle(bot: Bot, cfg: Config, client: MoodleClient, conn: sqlite3.Connection
                 bot.message("Telegram delivery failed. Pending alerts will be retried at the next check.")
         elif request.name == "files":
             file_menu.show(bot, cfg, conn)
-        elif request.name == "help":
-            bot.message(HELP)
         elif request.name in {"page", "download"}:
             file_menu.select(bot, cfg, client, conn, request.data, request.message_id)
     except AuthError:

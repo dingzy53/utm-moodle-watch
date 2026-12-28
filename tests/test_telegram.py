@@ -105,15 +105,18 @@ def test_document_is_multipart_and_checks_actual_bytes(api, monkeypatch):
 
 
 @pytest.mark.parametrize("status, code", [(200, 429), (429, 429), (302, 302), (401, 401), (502, 502)])
-def test_redacts_errors_and_never_follows_redirects(api, status, code):
+def test_redacts_errors_and_never_follows_redirects(api, status, code, monkeypatch):
     api.status = status
     api.response = json.dumps({"ok": False, "error_code": code,
                                "parameters": {"retry_after": 11}, "description": TOKEN}).encode()
     bot = Bot(TOKEN, CHAT)
+    waits = []
+    monkeypatch.setattr(telegram.time, "sleep", waits.append)
     with pytest.raises(TelegramError) as error:
         bot.message("test")
     assert error.value.code == code and error.value.retry_after == 11
-    assert len(api.calls) == 1
+    assert waits == ([11] if code == 429 else [])
+    assert len(api.calls) == (2 if code == 429 else 1)
     assert TOKEN not in str(error.value) + repr(bot) + repr(Config(telegram_bot_token=TOKEN))
     if code == 401:
         assert "setup --telegram-only" in str(error.value)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
@@ -97,9 +99,27 @@ def _multipart(chat_id: str, name: str, file: BinaryIO) -> tuple[dict, Iterator[
 class Bot:
     """All outgoing messages and the menu are bound to one configured chat."""
 
-    def __init__(self, token: str, chat_id: str):
+    def __init__(self, token: str, chat_id: str, *, interval: float = 0):
         self._token = token
         self.chat_id = chat_id
+        self._interval = interval
+        self._next_send = 0.0
+        self._pacing = threading.Lock()
+
+    def _send(self, method: str, params: dict, **kwargs):
+        # Pace text and documents together, without delaying callback answers or polls.
+        with self._pacing:
+            delay = self._next_send - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            self._next_send = time.monotonic() + self._interval
+        try:
+            return _tg(self._token, method, params, **kwargs)
+        except TelegramError as exc:
+            if exc.code != 429:
+                raise  # never retry a delivery with an ambiguous outcome
+            time.sleep(exc.retry_after or 2)
+            return _tg(self._token, method, params, **kwargs)
 
     def username(self) -> str:
         user = _tg(self._token, "getMe", {})["result"]
@@ -132,7 +152,7 @@ class Bot:
             params["reply_markup"] = {"inline_keyboard": keyboard}
         if edit is not None:
             params["message_id"] = edit
-        result = _tg(self._token, "editMessageText" if edit is not None else "sendMessage", params)["result"]
+        result = self._send("editMessageText" if edit is not None else "sendMessage", params)["result"]
         return result.get("message_id") if isinstance(result, dict) else None
 
     def answer(self, query_id: str, text: str) -> None:
@@ -140,4 +160,4 @@ class Bot:
 
     def document(self, name: str, file: BinaryIO) -> None:
         name = name.replace(self._token, "[redacted]")
-        _tg(self._token, "sendDocument", {"chat_id": self.chat_id}, document=(name, file), timeout=90)
+        self._send("sendDocument", {"chat_id": self.chat_id}, document=(name, file), timeout=90)
