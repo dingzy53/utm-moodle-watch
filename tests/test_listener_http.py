@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Queue
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from conftest import FakeMoodle, fake_body
 
 from utm_moodle import commands
@@ -15,10 +16,12 @@ from utm_moodle.client import ALLOWED
 from utm_moodle.config import save_config, save_token
 
 
-def test_phone_to_laptop_and_restart(env, monkeypatch):
+@pytest.mark.parametrize("interrupt_send", [False, True])
+def test_phone_to_laptop_and_restart(env, monkeypatch, interrupt_send):
     cfg, _, _ = env
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     incoming, done = Queue(), threading.Event()
+    stopped = threading.Event()
     messages, documents, files, offsets, menus = [], [], [], [], []
     fake = FakeMoodle()
 
@@ -74,13 +77,19 @@ def test_phone_to_laptop_and_restart(env, monkeypatch):
                     incoming.put([{"update_id": 7, "callback_query": {
                         "id": "71", "from": {"id": 42}, "data": choice["callback_data"],
                         "message": {"chat": {"id": 42}, **result}}}])
-                if "Saved 1" in params["text"] or params["text"] == commands.HELP:
-                    done.set()
             elif method == "sendDocument":
                 documents.append(body)
+                if interrupt_send:
+                    # Stop after Telegram receives the document but before it
+                    # acknowledges the HTTP request, an ambiguous delivery.
+                    done.set()
+                    stopped.wait(10)
+                    return
             else:
                 assert method == "answerCallbackQuery" and params["callback_query_id"] == "71"
             self.reply(json.dumps({"ok": True, "result": result}).encode())
+            if method == "sendMessage" and ("Saved 1" in params["text"] or params["text"] == commands.HELP):
+                done.set()
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
@@ -115,6 +124,7 @@ def test_phone_to_laptop_and_restart(env, monkeypatch):
         try:
             incoming.put([command(i, "/scan") for i in range(1, 6)] + [command(6, "/files")])
             run_once()
+            stopped.set()
             assert fake.calls.count("core_webservice_get_site_info") == 1
             assert set(fake.calls) <= ALLOWED
             assert messages.count("Checking Moodle…") == 1
@@ -122,6 +132,7 @@ def test_phone_to_laptop_and_restart(env, monkeypatch):
             assert len(documents) == len(files) == 1
             assert fake_body("L1.pdf") in documents[0]
             assert next(cfg.download_path.rglob("L1.pdf")).read_bytes() == fake_body("L1.pdf")
+            assert not list(cfg.download_path.rglob(".part-*"))
             incoming.put(None)
             incoming = Queue()
             offsets.clear()
@@ -132,6 +143,7 @@ def test_phone_to_laptop_and_restart(env, monkeypatch):
             assert len(menus) == 2 and menus[0]["scope"] == {"type": "chat", "chat_id": "42"}
             assert "synthetic-" not in repr((messages, documents, menus))
         finally:
+            stopped.set()
             incoming.put(None)
             server.shutdown()
             thread.join()
