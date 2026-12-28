@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 from .client import unescape_text
@@ -142,6 +144,33 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     migrate(conn)
     return conn
+
+
+@contextmanager
+def exclusive(name: str, *, wait: bool = True):
+    """Serialize work across processes without a long SQLite write transaction.
+
+    Yield whether we had to wait. The OS releases the lock even after a crash.
+    Telegram commands are a Linux feature. Leave other platforms' CLI alone.
+    """
+    if os.name != "posix":
+        yield False
+        return
+    import fcntl
+
+    directory = data_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / f"{name}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not wait:
+                raise
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            waited = True
+        else:
+            waited = False
+        yield waited
 
 
 # Files in the order the lecturer arranged them (needs the modules join as "m").
