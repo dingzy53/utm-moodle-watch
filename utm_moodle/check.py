@@ -165,8 +165,9 @@ def _maybe_digest(cfg, client, conn, site, notify) -> None:
     today = time.strftime("%Y-%m-%d", lt)
     if lt.tm_hour < cfg.digest_hour or get_meta(conn, site, "digest_date") == today:
         return
-    items = [e for e in app.upcoming(client, 2, cfg.overdue_days, cfg.course_names,
-                                     muted=load_muted(conn, site)) if not e["muted"]]
+    with exclusive("moodle"):
+        items = [e for e in app.upcoming(client, 2, cfg.overdue_days, cfg.course_names,
+                                         muted=load_muted(conn, site)) if not e["muted"]]
     text = format_digest(items)
     if not text or notify(text):
         with conn:

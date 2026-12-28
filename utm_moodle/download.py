@@ -16,13 +16,16 @@ import sqlite3
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
+from typing import BinaryIO
 
 from .client import AuthError, MoodleClient, MoodleError
 from .config import Config
-from .state import FILE_ORDER, decoded
+from .state import FILE_ORDER, decoded, exclusive
 
 # Characters each OS can't have in a file name. "legacy" is the Windows-safe set
 # every version before 0.2 used on all systems (folders like "01a _ Learning ...").
@@ -219,9 +222,11 @@ def matched_courses(rows: list[dict]) -> list[str]:
 def download_files(client: MoodleClient, conn: sqlite3.Connection, cfg: Config,
                    rows: list[dict], max_mb: int | None = None,
                    progress: Callable[[int, int, int, int, dict], None] | None = None,
+                   *, on_file: Callable[[BinaryIO], None] | None = None,
                    ) -> DownloadResult:
     """Download one file at a time, with a polite pause (never in parallel).
-    `progress(i, n, bytes_done, bytes_total, row)` is called before each file."""
+    `progress(i, n, bytes_done, bytes_total, row)` is called before each file.
+    `on_file` receives verified Moodle bytes, never an existing local file."""
     res = DownloadResult()
     limit = (max_mb if max_mb is not None else cfg.max_file_mb) * 1024 * 1024
     root = cfg.download_path
@@ -233,67 +238,98 @@ def download_files(client: MoodleClient, conn: sqlite3.Connection, cfg: Config,
         done += row["filesize"] or 0
         info = {"id": row["id"], "course": row["shortname"], "filename": row["filename"],
                 "size": row["filesize"]}
-        prev = row["downloaded_path"]
-        if (prev and row["downloaded_timemodified"] == row["timemodified"]
-                and Path(prev).exists()):
-            conn.execute("UPDATE files SET pending=NULL WHERE id=?", (row["id"],))
-            res.skipped.append({**info, "path": prev})
-            continue
         if limit and (row["filesize"] or 0) > limit:
             res.too_big.append(info)
             continue
         try:
-            dest_dir = _confined(root, target_dir(cfg, row))
-            dest = _confined(root, dest_dir / safe_name(row["filename"], "file"))
-            dest = _free_name(dest, updated=bool(prev) or row["pending"] == "updated")
-            _fetch(client, row["fileurl"], row["filename"], dest, limit, row["filesize"] or 0)
+            with exclusive("moodle"):
+                _download_one(client, conn, cfg, row, limit, info, res, on_file)
         except AuthError:
-            conn.commit()
             raise
-        except (MoodleError, OSError) as exc:
-            res.failed.append({**info, "error": str(exc)})
-            continue
-        conn.execute(
-            "UPDATE files SET pending=NULL, downloaded_path=?, downloaded_timemodified=? "
-            "WHERE id=?", (str(dest), row["timemodified"], row["id"]),
-        )
-        conn.commit()
-        res.saved.append({**info, "path": str(dest)})
-        time.sleep(0.2)
-    conn.commit()
+        except (MoodleError, OSError, HTTPException) as exc:
+            error = str(exc) if isinstance(exc, MoodleError) else "file transfer or local save failed"
+            res.failed.append({**info, "error": error})
     return res
 
 
-def _fetch(client: MoodleClient, fileurl: str, filename: str, dest: Path, limit: int,
-           expected: int = 0) -> None:
-    resp, ctype = client.open_file(fileurl)
+def _download_one(client, conn, cfg, row, limit, info, res, on_file):
+    # A queued button must not consume a newer version discovered by a scan.
+    current = conn.execute("SELECT * FROM files WHERE id=? AND site=?",
+                           (row["id"], cfg.base_url)).fetchone()
+    if not current or any(current[k] != row[k] for k in ("timemodified", "filesize", "courseid")):
+        raise MoodleError("the file changed since it was listed")
+    row = {**row, **current}
+    root = cfg.download_path
+    prev = current["downloaded_path"]
+    existing = (prev and row["downloaded_timemodified"] == row["timemodified"]
+                and not row["pending"] and Path(prev).is_file())
+    if existing:
+        if on_file:
+            # The local copy could contain private annotations or be a symlink.
+            # Use a fresh copy for the chat without touching the user's file.
+            _confined(root, Path(prev))
+            with _fetch(client, row, root, None, limit) as file:
+                on_file(file)
+            time.sleep(0.2)
+        res.skipped.append({**info, "path": prev})
+        return
+    dest_dir = _confined(root, target_dir(cfg, row))
+    dest = _confined(root, dest_dir / safe_name(row["filename"], "file"))
+    dest = _free_name(dest, updated=bool(prev) or row["pending"] == "updated")
+    with _fetch(client, row, root, dest, limit) as file:
+        with conn:
+            conn.execute(
+                "UPDATE files SET pending=NULL, downloaded_path=?, downloaded_timemodified=? "
+                "WHERE id=?", (str(dest), row["timemodified"], row["id"]),
+            )
+        res.saved.append({**info, "path": str(dest)})
+        if on_file:
+            on_file(file)
+    time.sleep(0.2)
+
+
+@contextmanager
+def _fetch(client: MoodleClient, row: dict, root: Path, dest: Path | None,
+           limit: int) -> Iterator[BinaryIO]:
+    """Stage in the destination directory. Link atomically, then share the open
+    descriptor. An existing path is never opened for reading or writing."""
+    directory = dest.parent if dest else root
+    directory.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".part-")
+    try:
+        with os.fdopen(fd, "w+b") as file:
+            _stream(client, row, file, limit)
+            file.seek(0)
+            if dest:
+                os.chmod(tmp, 0o644)  # same mode as a normal course file
+                try:
+                    os.link(tmp, dest)
+                except FileExistsError:
+                    raise MoodleError(f"{dest} already exists") from None
+            if os.name == "posix":
+                os.unlink(tmp)  # don't leave a .part file during a long Telegram send
+            yield file
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _stream(client: MoodleClient, row: dict, file: BinaryIO, limit: int) -> None:
+    resp, ctype = client.open_file(row["fileurl"])
+    filename = row["filename"].lower()
+    total = 0
     with resp:
-        first = resp.read(64 * 1024)
-        ctype = ctype.lower()
-        is_htmlname = filename.lower().endswith((".html", ".htm"))
-        is_jsonname = filename.lower().endswith(".json")
-        if ("text/html" in ctype and not is_htmlname) or (
-            first.lstrip().startswith(b'{"error"') and not is_jsonname
-        ):
+        chunk = resp.read(64 * 1024)
+        if (("text/html" in ctype.lower() and not filename.endswith((".html", ".htm")))
+                or (chunk.lstrip().startswith((b'{"error"', b'{"exception"', b'{"errorcode"'))
+                    and not filename.endswith(".json"))):
             raise AuthError("Moodle returned an error page instead of the file "
                             "(token expired?). Re-run `utm-moodle setup`.")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".part-")
-        try:
-            total = len(first)
-            with os.fdopen(fd, "wb") as out:
-                out.write(first)
-                while chunk := resp.read(1024 * 1024):
-                    total += len(chunk)
-                    if limit and total > limit:
-                        raise MoodleError("file is larger than the size cap")
-                    out.write(chunk)
-            if expected and total != expected:  # cut off mid-way, or not the listed file
-                raise MoodleError(f"download incomplete: got {total} of {expected} bytes")
-            os.chmod(tmp, 0o644)  # mkstemp makes 0600; course files are not secret
-            try:
-                os.link(tmp, dest)  # atomic and fails if dest exists: never clobbers
-            except FileExistsError:
-                raise MoodleError(f"{dest} already exists") from None
-        finally:
-            Path(tmp).unlink(missing_ok=True)
+        while chunk:
+            total += len(chunk)
+            if limit and total > limit:
+                raise MoodleError("file is larger than the size cap")
+            file.write(chunk)
+            chunk = resp.read(1024 * 1024)
+    expected = row["filesize"]
+    if expected and total != expected:
+        raise MoodleError(f"download incomplete: got {total} of {expected} bytes")
