@@ -1,4 +1,4 @@
-"""Automatic checks: the systemd user timer, and when it runs.
+"""The systemd user timer, its schedule and the separate optional Telegram service.
 
 `install()` writes utm-moodle-check.{service,timer} into ~/.config/systemd/user/,
 pointing at this installation's `utm-moodle`. A schedule other than the default
@@ -18,6 +18,7 @@ from pathlib import Path
 
 TIMER = "utm-moodle-check.timer"
 SERVICE = "utm-moodle-check.service"
+BOT_SERVICE = "utm-moodle-bot.service"
 HEADER = "# Written by `utm-moodle schedule`. Remove with `utm-moodle schedule --reset`.\n"
 DEFAULT = ["*-*-* 08,11,14,17,20,23:00"]  # the timer's own schedule
 
@@ -111,6 +112,55 @@ def uninstall() -> str | None:
     _remove_dropin()
     # The timer is gone, so only reload (try-restart would fail on a missing unit).
     return problem or _systemctl(["daemon-reload"])
+
+
+def bot_unit_text() -> str:
+    def arg(value):
+        text = str(value).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
+        return _q(text.replace("\n", "\\n").replace("\r", "\\r"))
+
+    env = ""
+    for key in ("UTM_MOODLE_CONFIG_DIR", "UTM_MOODLE_DATA_DIR"):
+        if os.environ.get(key):
+            directory = Path(os.environ[key]).expanduser().absolute()
+            env += f"Environment={arg(f'{key}={directory}')}\n"
+    return (
+        "# Written by `utm-moodle bot --install`.\n"
+        "[Unit]\nDescription=Listen for UTM Moodle commands on Telegram\n"
+        "After=network-online.target\n\n"
+        f"[Service]\nType=simple\n{env}ExecStart={arg(executable())} bot --run\n"
+        "Restart=on-failure\nRestartSec=15s\nRestartPreventExitStatus=3\n"
+        "TimeoutStopSec=10s\nNice=10\nUMask=0077\nNoNewPrivileges=yes\n\n"
+        "[Install]\nWantedBy=default.target\n"
+    )
+
+
+def bot_installed() -> bool:
+    return (unit_dir() / BOT_SERVICE).is_file()
+
+
+def bot_status() -> tuple[bool, bool]:
+    """Enabled at login, currently running."""
+    enabled = _systemctl(["is-enabled", "--quiet", BOT_SERVICE]) is None
+    active = _systemctl(["is-active", "--quiet", BOT_SERVICE]) is None
+    return enabled, active
+
+
+def install_bot() -> str | None:
+    path = unit_dir() / BOT_SERVICE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        path.unlink()
+    path.write_text(bot_unit_text())
+    return _systemctl(["daemon-reload"], ["enable", "--now", BOT_SERVICE])
+
+
+def uninstall_bot() -> str | None:
+    problem = _systemctl(["disable", "--now", BOT_SERVICE])
+    if problem:
+        return problem
+    (unit_dir() / BOT_SERVICE).unlink(missing_ok=True)
+    return _systemctl(["daemon-reload"])
 
 
 def cron_line() -> str:

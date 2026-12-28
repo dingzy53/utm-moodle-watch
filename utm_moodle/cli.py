@@ -8,6 +8,7 @@ import html
 import json
 import re
 import shutil
+import subprocess
 import sys
 
 from . import app, check, doctor, shapes
@@ -18,6 +19,7 @@ from .config import (
     Config,
     NotConfigured,
     load_config,
+    load_token,
     normalize_site_url,
     save_config,
     save_token,
@@ -410,6 +412,52 @@ def cmd_schedule(args) -> int:
     return 0
 
 
+def cmd_bot(args) -> int:
+    from . import listener
+    from .telegram import Bot, TelegramError
+
+    if args.run:
+        return listener.run()
+    if not sched.has_systemd():
+        print("The Telegram service needs Linux with systemd. Use utm-moodle bot --run "
+              "to listen in a terminal.", file=sys.stderr)
+        return 1
+    try:
+        if args.install:
+            listener.configured()
+            if not load_token():
+                raise NotConfigured("Run utm-moodle setup --moodle-only first.")
+            problem = sched.install_bot()
+            if not problem:
+                print(f"Telegram commands enabled. Service installed in {sched.unit_dir()}.")
+                return 0
+        elif not sched.bot_installed():
+            print("Telegram commands are off. Enable them with utm-moodle bot --install.")
+            return 0 if args.uninstall else 1
+        elif args.uninstall:
+            problem = sched.uninstall_bot()
+            if not problem:
+                print("Telegram command service removed. Scheduled alerts are unchanged.")
+                try:
+                    cfg = listener.configured()
+                    Bot(cfg.telegram_bot_token, cfg.telegram_chat_id).menu({})
+                except (TelegramError, NotConfigured):
+                    print("Could not clear the Telegram menu. Old commands may still appear.",
+                          file=sys.stderr)
+                return 0
+        else:
+            enabled, active = sched.bot_status()
+            print(f"{sched.BOT_SERVICE}: {'running' if active else 'inactive'}, "
+                  f"{'enabled' if enabled else 'disabled'} at login.")
+            if not active:
+                print(f"Check logs with journalctl --user -u {sched.BOT_SERVICE}.")
+            return 0 if active else 1
+    except (OSError, subprocess.SubprocessError):
+        problem = "Cannot manage the user service. Check permissions and the systemd user session."
+    print(f"! {problem}", file=sys.stderr)
+    return 1
+
+
 def cmd_tidy(args) -> int:
     cfg = load_config()
     conn = connect()
@@ -601,6 +649,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--uninstall", action="store_true", help="turn automatic checks off")
     s.add_argument("--dry-run", action="store_true", help="show it, change nothing")
     s.set_defaults(func=cmd_schedule)
+
+    s = sub.add_parser("bot", help="show or manage the optional Telegram command service")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--install", action="store_true", help="enable Telegram commands at login")
+    g.add_argument("--uninstall", action="store_true", help="remove the command service and menu")
+    g.add_argument("--status", action="store_true", help="show service status (the default)")
+    g.add_argument("--run", action="store_true", help="listen in the foreground")
+    s.set_defaults(func=cmd_bot)
 
     s = sub.add_parser("doctor", help="check that read-only also holds for Claude")
     s.add_argument("--probe", action="store_true",
