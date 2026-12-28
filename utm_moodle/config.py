@@ -58,7 +58,7 @@ class Config:
     group_hint: bool = False    # hint when a "group" assignment is submitted individually
     number_sections: bool = False  # download folders like "03 Week 3"
     digest_hour: int | None = None  # e.g. 8: one morning digest instead of 48 h reminders
-    telegram_bot_token: str = ""
+    telegram_bot_token: str = field(default="", repr=False)
     telegram_chat_id: str = ""
     course_folders: dict[str, str] = field(default_factory=dict)  # courseid -> folder name
     course_names: dict[str, str] = field(default_factory=dict)    # courseid or code -> nickname

@@ -1,16 +1,13 @@
-"""Send-only Telegram notifications, and the text format of a check report."""
+"""Telegram setup, alerts and the text format of a check report."""
 
 from __future__ import annotations
 
-import json
 import re
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections import defaultdict
 from html import escape
 
 from .scan import Report
+from .telegram import Bot, _tg
 from .timefmt import fmt_time
 
 TG_LIMIT = 4000  # Telegram's hard limit is 4096 characters
@@ -177,32 +174,15 @@ def _chunks(text: str, limit: int = TG_LIMIT) -> list[str]:
     return out
 
 
-def _tg(bot_token: str, method: str, params: dict) -> dict:
-    url = f"https://api.telegram.org/bot{bot_token}/{method}"
-    req = urllib.request.Request(url, data=urllib.parse.urlencode(params).encode())
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read())
-    except urllib.error.HTTPError as exc:  # don't let the URL (with bot token) leak
-        detail = exc.read().decode("utf-8", "replace")[:300]
-        raise RuntimeError(f"Telegram {method} failed: HTTP {exc.code} {detail}") from None
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Telegram {method} failed: {exc.reason}") from None
-    except Exception as exc:  # e.g. http.client.InvalidURL, whose message contains the URL
-        raise RuntimeError(f"Telegram {method} failed: {type(exc).__name__}") from None
-
-
 def send_telegram(bot_token: str, chat_id: str, html_text: str) -> None:
+    bot = Bot(bot_token, chat_id)
     for part in _chunks(html_text):
-        _tg(bot_token, "sendMessage", {
-            "chat_id": chat_id, "text": part, "parse_mode": "HTML",
-            "disable_web_page_preview": "true",
-        })
+        bot.message(part)
 
 
 def bot_username(bot_token: str) -> str:
     """Check the token with Telegram (getMe) and return the bot's @username."""
-    return _tg(bot_token, "getMe", {}).get("result", {}).get("username", "?")
+    return Bot(bot_token, "").username()
 
 
 def find_chat_id(bot_token: str) -> str | None:
