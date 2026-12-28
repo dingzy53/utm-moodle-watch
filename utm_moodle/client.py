@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import html
 import json
+import posixpath
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -56,16 +57,19 @@ def unescape_text(s: str | None) -> str | None:
     return s
 
 
-def _decode_names(obj: Any) -> Any:
+def _decode_names(obj: Any, token: str) -> Any:
     if isinstance(obj, list):
         for item in obj:
-            _decode_names(item)
+            _decode_names(item, token)
     elif isinstance(obj, dict):
         for key, value in obj.items():
-            if key in _NAME_KEYS and isinstance(value, str):
-                obj[key] = unescape_text(value)
+            if isinstance(value, str):
+                if key in _NAME_KEYS:
+                    value = unescape_text(value)
+                # Even a link or error echoed by Moodle must not expose our token.
+                obj[key] = value.replace(token, "[redacted]") if token else value
             elif isinstance(value, (dict, list)):
-                _decode_names(value)
+                _decode_names(value, token)
     return obj
 
 
@@ -85,6 +89,12 @@ class ForbiddenCall(Exception):
     """Something tried to call a Moodle function outside the read-only allowlist."""
 
 
+def _pluginfile_path(path: str, endpoint: str) -> bool:
+    """A dot segment, even encoded, must not escape the file endpoint."""
+    decoded = urllib.parse.unquote(path).replace("\\", "/")
+    return path.startswith(endpoint + "/") and posixpath.normpath(decoded).startswith(endpoint + "/")
+
+
 class _RedirectGuard(urllib.request.HTTPRedirectHandler):
     """Follow a redirect only to `origin` (scheme, host), and never when origin is None.
 
@@ -92,24 +102,26 @@ class _RedirectGuard(urllib.request.HTTPRedirectHandler):
     base_url is wrong (and urllib would silently resend the POST as a GET), and
     a file URL should never send us to another site."""
 
-    def __init__(self, origin: tuple[str, str] | None):
+    def __init__(self, origin: tuple[str, str] | None, endpoint: str):
         self.origin = origin
+        self.endpoint = endpoint
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         parts = urllib.parse.urlsplit(newurl)  # urllib has already made it absolute
-        if self.origin is not None and (parts.scheme, parts.netloc) == self.origin:
+        if ((parts.scheme, parts.netloc) == self.origin
+                and _pluginfile_path(parts.path, self.endpoint)):
             return super().redirect_request(req, fp, code, msg, headers, newurl)
         fp.close()
-        # Show only scheme, host and path: the query string is never echoed.
+        # User info, path and query could all contain credentials.
         raise MoodleError(
             f"Moodle redirected the request (HTTP {code}) to "
-            f"{parts.scheme}://{parts.netloc}{parts.path}; refusing to follow it. "
+            f"{parts.hostname}; refusing to follow it. "
             "If the site URL changed (new semester), run `utm-moodle setup --moodle-only`."
         )
 
 
-def _opener(origin: tuple[str, str] | None) -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(_RedirectGuard(origin))
+def _opener(origin: tuple[str, str] | None, endpoint: str = "") -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_RedirectGuard(origin, endpoint))
 
 
 def _flatten(params: dict[str, Any], prefix: str = "") -> list[tuple[str, str]]:
@@ -153,7 +165,8 @@ class MoodleClient:
         self._origin = (parsed.scheme, parsed.netloc)
         self._base_path = parsed.path.rstrip("/")
         self._rest_opener = _opener(None)           # server.php: no redirects at all
-        self._file_opener = _opener(self._origin)   # files: same site only
+        self._file_endpoint = self._base_path + "/webservice/pluginfile.php"
+        self._file_opener = _opener(self._origin, self._file_endpoint)
 
     def __repr__(self) -> str:  # never leak the token in logs or tracebacks
         return f"MoodleClient({self.base_url!r}, token=<hidden>)"
@@ -161,8 +174,14 @@ class MoodleClient:
     # ------------------------------------------------------------------ core
     def _transport(self, url: str, body: bytes) -> bytes:
         req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT})
-        with self._rest_opener.open(req, timeout=TIMEOUT) as resp:
-            return resp.read()
+        try:
+            with self._rest_opener.open(req, timeout=TIMEOUT) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 401:
+                raise AuthError("Moodle rejected the token (HTTP 401)", "invalidtoken") from None
+            raise OSError(f"Moodle request failed (HTTP {exc.code})") from None
 
     def _call(self, wsfunction: str, **params: Any) -> Any:
         if wsfunction not in ALLOWED:
@@ -184,10 +203,12 @@ class MoodleClient:
         if isinstance(data, dict) and "exception" in data:
             code = data.get("errorcode")
             msg = f"{wsfunction}: {data.get('message', 'error')} ({code})"
+            if self._token:
+                msg = msg.replace(self._token, "[redacted]")
             if code == "invalidtoken":  # accessexception = "not allowed here", not a dead token
                 raise AuthError(msg, code)
             raise MoodleError(msg, code)
-        return _decode_names(data)
+        return _decode_names(data, self._token)
 
     # ------------------------------------------------------- read-only API
     def site_info(self) -> dict:
@@ -241,14 +262,14 @@ class MoodleClient:
         """Only ever send the token to this Moodle site's pluginfile endpoint."""
         parts = urllib.parse.urlsplit(fileurl)
         if (parts.scheme, parts.netloc) != self._origin:
-            raise MoodleError(f"refusing to send token to foreign host: {parts.netloc}")
-        ws = self._base_path + "/webservice/pluginfile.php"
+            raise MoodleError("refusing to send token to a foreign host")
+        ws = self._file_endpoint
         plain = self._base_path + "/pluginfile.php"
         path = parts.path
         if path.startswith(plain + "/"):
             path = ws + path[len(plain):]
-        if not path.startswith(ws + "/"):
-            raise MoodleError(f"not a Moodle file URL: {parts.path}")
+        if not _pluginfile_path(path, ws):
+            raise MoodleError("not a Moodle file URL")
         query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query) if k != "token"]
         query.append(("token", self._token))
         return urllib.parse.urlunsplit(
@@ -257,12 +278,18 @@ class MoodleClient:
 
     def open_file(self, fileurl: str) -> tuple[BinaryIO, str]:
         """Open a course file for streaming. Returns (response, content_type)."""
-        url = self._safe_file_url(fileurl)
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
+            url = self._safe_file_url(fileurl)
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             resp = self._file_opener.open(req, timeout=TIMEOUT)
         except urllib.error.HTTPError as exc:
+            exc.close()
             if exc.code in (401, 403):
                 raise AuthError(f"file download refused (HTTP {exc.code})") from None
             raise MoodleError(f"file download failed (HTTP {exc.code})") from None
+        except MoodleError:
+            raise
+        except Exception:
+            # InvalidURL and network errors can include the full token-bearing URL.
+            raise MoodleError("could not open the Moodle file") from None
         return resp, resp.headers.get("Content-Type", "")

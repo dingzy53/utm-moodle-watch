@@ -8,11 +8,10 @@ import html
 import json
 import re
 import shutil
+import subprocess
 import sys
-import time
-import urllib.error
 
-from . import app, doctor, events, shapes
+from . import app, check, doctor, shapes
 from . import mute as mute_mod
 from . import schedule as sched
 from .client import AuthError, MoodleClient, MoodleError, request_token
@@ -20,6 +19,7 @@ from .config import (
     Config,
     NotConfigured,
     load_config,
+    load_token,
     normalize_site_url,
     save_config,
     save_token,
@@ -38,12 +38,11 @@ from .notify import (
     extract_bot_token,
     find_chat_id,
     fmt_size,
-    format_digest,
     format_report,
     send_telegram,
 )
-from .scan import course_label, run_check
-from .state import connect, get_meta, set_meta
+from .scan import course_label
+from .state import connect
 from .timefmt import fmt_time
 
 
@@ -135,146 +134,36 @@ def cmd_setup(args) -> int:
 
 
 # ---------------------------------------------------------------- check
-def _notify(cfg: Config, conn, site: str, text: str) -> bool:
-    """Send one message. On failure the caller leaves its state pending, so the
-    next run retries (report events stay unnotified, alert flags stay unset)."""
-    try:
-        send_telegram(cfg.telegram_bot_token, cfg.telegram_chat_id, text)
-        return True
-    except RuntimeError as exc:
-        print(f"Telegram send failed, will retry next run: {exc}", file=sys.stderr)
-        return False
-
-
-def _flush_outbox(cfg: Config, conn, site: str) -> bool:
-    """Send a text outbox left by versions before the events table, once."""
-    pending = get_meta(conn, site, "outbox")
-    if not pending:
-        return True
-    try:
-        send_telegram(cfg.telegram_bot_token, cfg.telegram_chat_id,
-                      "<i>(delayed from an earlier check)</i>\n" + pending)
-    except RuntimeError as exc:
-        print(f"Telegram still failing: {exc}", file=sys.stderr)
-        return False
-    with conn:
-        conn.execute("DELETE FROM meta WHERE site=? AND key='outbox'", (site,))
-    return True
-
-
-NETWORK_ALERT_AFTER = 3  # consecutive failed runs before Telegram hears about it
-_ALERTS = {
-    "auth": "⚠️ UTM eLearning watcher: the Moodle token no longer works. Run "
-            "<code>utm-moodle setup --moodle-only</code> (also needed when the semester "
-            "site URL changes).",
-    "moodle": "⚠️ UTM eLearning watcher: checks are failing: {err}\nIf the semester "
-              "changed, run <code>utm-moodle setup --moodle-only</code>.",
-    "network": "⚠️ UTM eLearning watcher: the last {n} checks could not reach the site "
-               "({err}). Checks continue; you'll hear when it recovers.",
-}
-
-
-def _alert_once(cfg: Config, conn, site: str, kind: str, notify: bool, **fmt) -> None:
-    """One Telegram alert per failure kind until checks work again."""
-    if not notify or get_meta(conn, site, f"alerted:{kind}") is not None:
-        return
-    text = _ALERTS[kind].format(**{k: html.escape(str(v)) for k, v in fmt.items()})
-    if _notify(cfg, conn, site, text):
-        with conn:
-            set_meta(conn, site, f"alerted:{kind}", str(int(time.time())))
-
-
-def _recovered(cfg: Config, conn, site: str, notify: bool) -> None:
-    with conn:
-        alerted = [r["key"] for r in conn.execute(
-            "SELECT key FROM meta WHERE site=? AND (key LIKE 'alerted:%' OR key='auth_alerted')",
-            (site,))]
-        conn.execute("DELETE FROM meta WHERE site=? AND (key LIKE 'alerted:%' "
-                     "OR key IN ('auth_alerted', 'net_failures'))", (site,))
-    if alerted and notify:
-        _notify(cfg, conn, site, "✅ UTM eLearning watcher: checks are working again.")
-
-
-def _maybe_digest(cfg: Config, client, conn, site: str, now: float | None = None) -> bool:
-    """Once a day, at the first check from digest_hour on: today's and tomorrow's
-    deadlines and overdue items, muted ones left out."""
-    lt = time.localtime(now or time.time())
-    today = time.strftime("%Y-%m-%d", lt)
-    if lt.tm_hour < cfg.digest_hour or get_meta(conn, site, "digest_date") == today:
-        return True
-    items = [e for e in app.upcoming(client, 2, cfg.overdue_days, cfg.course_names,
-                                     muted=load_muted(conn, site)) if not e["muted"]]
-    text = format_digest(items)
-    if text and not _notify(cfg, conn, site, text):
-        return False
-    with conn:
-        set_meta(conn, site, "digest_date", today)
-    return True
-
-
 def cmd_check(args) -> int:
     cfg, client, conn = app.open_all()
-    site = client.base_url
+
+    def send(text: str) -> None:
+        send_telegram(cfg.telegram_bot_token, cfg.telegram_chat_id, text)
+
     notify = cfg.telegram_enabled and not args.no_notify
-    sent_ok = _flush_outbox(cfg, conn, site) if notify else True
-    try:
-        rep = run_check(client, conn, cfg)
-    except AuthError as exc:
-        print(f"Authentication problem: {exc}", file=sys.stderr)
-        if get_meta(conn, site, "auth_alerted") is None:  # set by older versions
-            _alert_once(cfg, conn, site, "auth", notify)
+    result = check.run(cfg, client, conn, send if notify else None, defer=args.no_notify)
+    if result.telegram_error:
+        print(f"{result.telegram_error} Will retry next run.", file=sys.stderr)
+    if result.error:
+        print(plain(result.message), file=sys.stderr)
         if args.json:
-            emit_json({"ok": False, "error": "auth", "message": str(exc)})
-        return 2
-    except MoodleError as exc:  # e.g. a redirect: usually a new semester URL
-        print(f"Moodle error: {exc}", file=sys.stderr)
-        _alert_once(cfg, conn, site, "moodle", notify, err=exc)
-        if args.json:
-            emit_json({"ok": False, "error": "moodle", "message": str(exc)})
-        return 1
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        n = int(get_meta(conn, site, "net_failures") or 0) + 1
-        with conn:
-            set_meta(conn, site, "net_failures", str(n))
-        print(f"Network problem ({n} in a row), will retry next run: {exc}", file=sys.stderr)
-        if n >= NETWORK_ALERT_AFTER:
-            _alert_once(cfg, conn, site, "network", notify, n=n,
-                        err=getattr(exc, "reason", None) or exc)
-        if args.json:
-            emit_json({"ok": False, "error": "network", "message": str(exc), "in_a_row": n})
-        return 1
-    _recovered(cfg, conn, site, notify)
-    for err in rep.errors:
+            data = {"ok": False, "error": result.error, "message": plain(result.message)}
+            if result.failures:
+                data["in_a_row"] = result.failures
+            emit_json(data)
+        return 2 if result.error == "auth" else 1
+    out = result.report
+    for err in out.errors:
         print(f"warning: {err}", file=sys.stderr)
-    # Send everything not yet notified, including findings from scans started
-    # elsewhere (Claude's whats_new) and from runs whose Telegram send failed.
-    rows = events.pending(conn, site)
-    out = events.report_from(conn, site, cfg, rows)
-    if cfg.digest_hour is not None:
-        out.due_soon = []  # the morning digest covers deadlines instead
-    if out.baseline or out.has_changes:
-        text = format_report(out)
-        if not args.json:
-            print(plain(text))
-        if notify:
-            ok = _notify(cfg, conn, site, text)
-            sent_ok = ok and sent_ok
-        else:  # printed is delivered, unless --no-notify defers it to Telegram
-            ok = not args.no_notify
-        if ok:
-            events.mark_notified(conn, [r["id"] for r in rows])
-    else:
-        events.mark_notified(conn, [r["id"] for r in rows])  # e.g. expired reminders
-        if not args.quiet and not args.json:
-            print(f"No changes across {len(rep.courses)} courses. "
-                  f"{rep.pending_count} file(s) pending.")
-    if notify and cfg.digest_hour is not None:
-        sent_ok = _maybe_digest(cfg, client, conn, site) and sent_ok
     if args.json:
-        emit_json({"ok": True, "courses": len(rep.courses), "pending_files": rep.pending_count,
-                   "telegram_backlog": not sent_ok, "warnings": rep.errors,
+        emit_json({"ok": True, "courses": len(out.courses), "pending_files": out.pending_count,
+                   "telegram_backlog": bool(result.telegram_error), "warnings": out.errors,
                    **shapes.report(out)})
-    return 0 if sent_ok else 4
+    elif out.baseline or out.has_changes:
+        print(plain(format_report(out)))
+    elif not args.quiet:
+        print(f"No changes across {len(out.courses)} courses. {out.pending_count} file(s) pending.")
+    return 4 if result.telegram_error else 0
 
 
 # --------------------------------------------------------------- status
@@ -523,6 +412,52 @@ def cmd_schedule(args) -> int:
     return 0
 
 
+def cmd_bot(args) -> int:
+    from . import listener
+    from .telegram import Bot, TelegramError
+
+    if args.run:
+        return listener.run()
+    if not sched.has_systemd():
+        print("The Telegram service needs Linux with systemd. Use utm-moodle bot --run "
+              "to listen in a terminal.", file=sys.stderr)
+        return 1
+    try:
+        if args.install:
+            listener.configured()
+            if not load_token():
+                raise NotConfigured("Run utm-moodle setup --moodle-only first.")
+            problem = sched.install_bot()
+            if not problem:
+                print(f"Telegram commands enabled. Service installed in {sched.unit_dir()}.")
+                return 0
+        elif not sched.bot_installed():
+            print("Telegram commands are off. Enable them with utm-moodle bot --install.")
+            return 0 if args.uninstall else 1
+        elif args.uninstall:
+            problem = sched.uninstall_bot()
+            if not problem:
+                print("Telegram command service removed. Scheduled alerts are unchanged.")
+                try:
+                    cfg = listener.configured()
+                    Bot(cfg.telegram_bot_token, cfg.telegram_chat_id).menu({})
+                except (TelegramError, NotConfigured):
+                    print("Could not clear the Telegram menu. Old commands may still appear.",
+                          file=sys.stderr)
+                return 0
+        else:
+            enabled, active = sched.bot_status()
+            print(f"{sched.BOT_SERVICE}: {'running' if active else 'inactive'}, "
+                  f"{'enabled' if enabled else 'disabled'} at login.")
+            if not active:
+                print(f"Check logs with journalctl --user -u {sched.BOT_SERVICE}.")
+            return 0 if active else 1
+    except (OSError, subprocess.SubprocessError):
+        problem = "Cannot manage the user service. Check permissions and the systemd user session."
+    print(f"! {problem}", file=sys.stderr)
+    return 1
+
+
 def cmd_tidy(args) -> int:
     cfg = load_config()
     conn = connect()
@@ -714,6 +649,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--uninstall", action="store_true", help="turn automatic checks off")
     s.add_argument("--dry-run", action="store_true", help="show it, change nothing")
     s.set_defaults(func=cmd_schedule)
+
+    s = sub.add_parser("bot", help="show or manage the optional Telegram command service")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--install", action="store_true", help="enable Telegram commands at login")
+    g.add_argument("--uninstall", action="store_true", help="remove the command service and menu")
+    g.add_argument("--status", action="store_true", help="show service status (the default)")
+    g.add_argument("--run", action="store_true", help="listen in the foreground")
+    s.set_defaults(func=cmd_bot)
 
     s = sub.add_parser("doctor", help="check that read-only also holds for Claude")
     s.add_argument("--probe", action="store_true",

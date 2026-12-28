@@ -9,7 +9,9 @@ or posts anything.
   changed deadlines, and work due within 48 h.
 - **Downloads:** files go into `~/UTM/<course>/<section>/`. Existing files are
   never overwritten.
-- **Commands:** check deadlines and whether you submitted each assignment.
+- **Telegram commands (optional)** let you check for changes and download files
+  from your phone. They run on the laptop without an AI agent or model calls.
+- **Terminal commands** show deadlines and whether you submitted each assignment.
 - **AI agents:** an optional MCP server lets Claude Code or another MCP client
   answer "what's new?", "what's due this week?" and "did I submit Lab 2?".
 
@@ -21,9 +23,9 @@ or posts anything.
 ## Requirements
 
 - Python 3.11+
-- Linux with systemd for automatic checks. On macOS or Windows, everything else
-  works; schedule `utm-moodle check --quiet` with cron or Task Scheduler.
-- A Telegram account (optional, for alerts)
+- Linux with systemd for the timer and the optional Telegram command service.
+  On macOS or Windows, schedule `utm-moodle check --quiet` with cron or Task Scheduler.
+- A Telegram account if you want alerts or phone commands.
 
 ## Install
 
@@ -65,6 +67,71 @@ loginctl enable-linger   # optional: keep checking while you're logged out
 ```
 
 That's it. Check that everything is in order with `utm-moodle doctor`.
+
+## Telegram commands on Linux (optional)
+
+**Only want alerts?** Skip this section. Updating leaves the listener off.
+
+If alerts already reach your private chat, use the same bot and configuration.
+Otherwise run `utm-moodle setup --telegram-only` and verify that the test message
+arrives in your own chat. Use a dedicated bot. Telegram allows only one receiver,
+and [long polling](https://core.telegram.org/bots/api#getupdates) cannot share a
+bot with a webhook.
+
+After updating, run these from your usual installation on the laptop.
+
+```sh
+utm-moodle bot --install     # enable and start utm-moodle-bot.service
+utm-moodle bot               # check whether it is running and enabled at login
+```
+
+Open the bot in Telegram and send `/help`. The service registers these three
+commands in [the menu for your chat](https://core.telegram.org/bots/api#setmycommands).
+
+| Command | What happens |
+|---|---|
+| `/scan` | Runs the same check as the timer. You get the changes or a “nothing new” reply. If a check is running, the bot waits for its result. |
+| `/files` | Shows files waiting for download, newest first. If none are waiting, shows the ten most recent files. Send `/scan` first to refresh. |
+| `/help` | Shows the commands and how to use the buttons. |
+
+**Downloading.** Each page shows up to five files. Tap a number for one file,
+or **Download all** for the entire list across pages. A new list replaces the
+old buttons. They also expire after 48 hours. If a file has changed since it
+was listed, request `/files` again.
+
+The laptop saves each file under `~/UTM` (or `download_root`) with the usual
+folder names and no overwrites. The bot also sends a copy to your chat.
+Above Telegram’s [50 MB document limit](https://core.telegram.org/bots/api#senddocument),
+the file stays on the laptop. Files above your local `max_file_mb` limit
+(200 MB by default) are skipped entirely. A failed Telegram send leaves the
+saved file intact.
+
+**Sleep and connection loss.** The service uses outbound long polling and
+backs off after errors. It runs while your user session is active, or after
+logout if you enabled linger. Telegram keeps
+[undelivered updates for up to 24 hours](https://core.telegram.org/bots/api#getting-updates).
+When the laptop reconnects, the latest of each repeated command runs once.
+Five queued `/scan` messages trigger one check. Repeated taps on the same file
+are merged too. The listener records a download as started before fetching
+it. If interrupted, check the laptop and tap again if needed. It won't
+automatically repeat that transfer after a restart.
+
+To turn off commands and remove the chat menu, run `utm-moodle bot --uninstall`.
+This leaves the timer, alerts, state and downloaded files in place. If Telegram
+is unreachable, menu entries may remain visible after the service stops.
+
+### Privacy
+
+- The service ignores commands and buttons from other chats. Keep the configured
+  chat private. If you manually configure a group, members of that group can
+  request and see course files.
+- Telegram receives the alerts, file and course names, and the file contents you
+  request. Only request material you can share there. For an already saved file,
+  the bot fetches a fresh Moodle copy so your local annotations stay private.
+- The listener opens no incoming port and calls no AI service or MCP tool.
+  It keeps the latest file selection in `state.db` and the polling offset and
+  queued actions in `telegram.db` alongside it. It stores no chat transcript.
+  Keep the configuration, tokens and databases private.
 
 ## Everyday use
 
@@ -159,10 +226,21 @@ State is kept in `~/.local/share/utm-moodle/state.db`.
 
 ## Troubleshooting
 
+- **Commands not responding** — run `utm-moodle bot --status` and check
+  `journalctl --user -u utm-moodle-bot.service`. A running service may be
+  waiting for Wi-Fi or Telegram. Check that no other process polls the bot.
+  To test in a terminal, stop the service first and run `utm-moodle bot --run`.
+- **Replacing the Telegram token or chat** — stop the listener with
+  `systemctl --user stop utm-moodle-bot.service`, run
+  `utm-moodle setup --telegram-only`, then start it again. A bot with an invalid
+  token cannot send you an error in chat.
+- **After a software or semester change**, restart an enabled listener with
+  `systemctl --user restart utm-moodle-bot.service`. Restart your MCP client too
+  if you use one.
 - **No alerts arriving:**
   - `systemctl --user list-timers utm-moodle-check.timer` shows the next run.
   - `journalctl --user -u utm-moodle-check` shows the logs.
-- **"token no longer works" or a redirect:** run `utm-moodle setup --moodle-only`.
+- **Expired Moodle token or a redirect** — run `utm-moodle setup --moodle-only`.
 - **Exit codes:**
 
   | Code | Meaning |
@@ -171,7 +249,7 @@ State is kept in `~/.local/share/utm-moodle/state.db`.
   | 1 | network or Moodle error |
   | 2 | authentication: run `setup` |
   | 3 | not configured |
-  | 4 | Telegram unreachable; messages are retried next run |
+  | 4 | Telegram unreachable during a check. Pending alerts retry next run. |
 
 - **Revoke access:** on Moodle, open Preferences → Security keys and reset the
   key. Then run `setup` again.
@@ -179,6 +257,7 @@ State is kept in `~/.local/share/utm-moodle/state.db`.
 ## Uninstall
 
 ```sh
+utm-moodle bot --uninstall        # if you enabled Telegram commands
 utm-moodle schedule --uninstall
 pipx uninstall utm-moodle-watch
 rm -r ~/.config/utm-moodle ~/.local/share/utm-moodle   # token, settings, state

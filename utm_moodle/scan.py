@@ -15,7 +15,7 @@ from html.parser import HTMLParser
 from .client import AuthError, MoodleClient, MoodleError
 from .config import Config
 from .mute import event_ref, load_muted, lookup
-from .state import get_meta, set_meta
+from .state import exclusive, get_meta, set_meta
 
 PAUSE_BETWEEN_COURSES = 0.4  # be polite to the university server
 DISCUSSIONS_PER_CHECK = 20   # newest announcements read per forum per check
@@ -190,7 +190,7 @@ def run_check(client: MoodleClient, conn: sqlite3.Connection, cfg: Config,
     now = int(now or time.time())
     site = client.base_url
     rep = Report(site=site)
-    with conn:  # one transaction: a crash halfway leaves the previous state intact
+    with exclusive("moodle"), conn:  # a crash halfway leaves the previous state intact
         rep.baseline = get_meta(conn, site, "baselined") is None
         info = client.site_info()
         available = {f.get("name") for f in info.get("functions", [])}

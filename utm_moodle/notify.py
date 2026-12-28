@@ -1,16 +1,14 @@
-"""Send-only Telegram notifications, and the text format of a check report."""
+"""Telegram setup, alerts and the text format of a check report."""
 
 from __future__ import annotations
 
-import json
 import re
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections import defaultdict
-from html import escape
+from dataclasses import replace
+from html import escape, unescape
 
 from .scan import Report
+from .telegram import Bot, _tg
 from .timefmt import fmt_time
 
 TG_LIMIT = 4000  # Telegram's hard limit is 4096 characters
@@ -75,7 +73,7 @@ def _text_change(t: dict) -> str:
     return "\n".join([head, body, *_links(t.get("links"))])
 
 
-def format_report(rep: Report) -> str:
+def format_report(rep: Report, *, interactive: bool = False) -> str:
     """HTML (Telegram subset) text for a report."""
     if rep.baseline:
         lines = ["<b>👀 UTM eLearning watcher is on</b>",
@@ -86,6 +84,10 @@ def format_report(rep: Report) -> str:
             lines += ["", "<b>⏰ Due soon</b>"]
             lines += [f"• {_link(d['name'], d['url'])} — {fmt_time(d['timesort'], rel=True)}"
                       for d in rep.due_soon]
+        # A delayed baseline can share the outbox with later discoveries.
+        later = replace(rep, baseline=False, due_soon=[])
+        if later.has_changes:
+            lines += ["", format_report(later, interactive=interactive)]
         return "\n".join(lines)
 
     by_course: dict[int | None, list[str]] = defaultdict(list)
@@ -135,8 +137,8 @@ def format_report(rep: Report) -> str:
     for cid, items in by_course.items():
         lines += ["", f"<b>{escape(rep.courses.get(cid, 'Other'))}</b>", *items]
     if rep.pending_count:
-        lines += ["", f"<i>{rep.pending_count} file(s) waiting. Download with "
-                      f"<code>utm-moodle download --new</code> or ask Claude.</i>"]
+        hint = "/files" if interactive else "<code>utm-moodle download --new</code> or ask Claude"
+        lines += ["", f"<i>{rep.pending_count} file(s) waiting. Download with {hint}.</i>"]
     return "\n".join(lines)
 
 
@@ -162,47 +164,49 @@ def format_digest(items: list[dict], now: int | None = None) -> str | None:
 
 
 def _chunks(text: str, limit: int = TG_LIMIT) -> list[str]:
-    out, cur = [], ""
-    for block in text.split("\n"):
-        while len(block) > limit:  # a single giant line: hard-split it
-            out.append(block[:limit])
-            block = block[limit:]
-        if len(cur) + len(block) + 1 > limit:
-            out.append(cur)
-            cur = block
+    """Pack whole lines. Never split inside a Telegram HTML tag or entity."""
+    if len(text) <= limit:
+        return [text] if text else []
+    out, cur, block = [], "", ""
+    depth = 0
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        block += line
+        # Only our own paired tags appear literally. Moodle text is escaped.
+        depth += line.count("<") - 2 * line.count("</")
+        if depth and i + 1 < len(lines):
+            continue
+        if cur and len(cur) + len(block) > limit:
+            if cur.strip():
+                out.append(cur.rstrip("\n"))
+            cur = ""
+        if depth or len(block) > limit:
+            # An unusually long formatted line: keep the text, splitting it
+            # before escaping so even a run of '&' produces valid HTML.
+            for char in unescape(re.sub(r"<[^>]*>", "", block)):
+                escaped = escape(char, quote=False)
+                if len(cur) + len(escaped) > limit:
+                    if cur.strip():
+                        out.append(cur.rstrip("\n"))
+                    cur = ""
+                cur += escaped
         else:
-            cur = f"{cur}\n{block}" if cur else block
-    if cur:
-        out.append(cur)
+            cur += block
+        block = ""
+    if cur.strip():
+        out.append(cur.rstrip("\n"))
     return out
 
 
-def _tg(bot_token: str, method: str, params: dict) -> dict:
-    url = f"https://api.telegram.org/bot{bot_token}/{method}"
-    req = urllib.request.Request(url, data=urllib.parse.urlencode(params).encode())
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read())
-    except urllib.error.HTTPError as exc:  # don't let the URL (with bot token) leak
-        detail = exc.read().decode("utf-8", "replace")[:300]
-        raise RuntimeError(f"Telegram {method} failed: HTTP {exc.code} {detail}") from None
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Telegram {method} failed: {exc.reason}") from None
-    except Exception as exc:  # e.g. http.client.InvalidURL, whose message contains the URL
-        raise RuntimeError(f"Telegram {method} failed: {type(exc).__name__}") from None
-
-
 def send_telegram(bot_token: str, chat_id: str, html_text: str) -> None:
+    bot = Bot(bot_token, chat_id)
     for part in _chunks(html_text):
-        _tg(bot_token, "sendMessage", {
-            "chat_id": chat_id, "text": part, "parse_mode": "HTML",
-            "disable_web_page_preview": "true",
-        })
+        bot.message(part)
 
 
 def bot_username(bot_token: str) -> str:
     """Check the token with Telegram (getMe) and return the bot's @username."""
-    return _tg(bot_token, "getMe", {}).get("result", {}).get("username", "?")
+    return Bot(bot_token, "").username()
 
 
 def find_chat_id(bot_token: str) -> str | None:
