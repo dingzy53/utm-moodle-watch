@@ -10,7 +10,8 @@ from . import check, file_menu
 from .client import AuthError, MoodleClient
 from .config import Config
 from .notify import _chunks
-from .telegram import Bot, TelegramError
+from .state import exclusive
+from .telegram import Bot
 
 COMMANDS = {
     "scan": "Check Moodle now and send any changes",
@@ -95,12 +96,13 @@ def handle(bot: Bot, cfg: Config, client: MoodleClient, conn: sqlite3.Connection
             if result.telegram_error:
                 bot.message("Telegram delivery failed. Pending alerts will be retried at the next check.")
         elif request.name == "files":
-            file_menu.show(bot, cfg, conn)
+            # A scan may hold SQLite's writer slot longer than its busy timeout.
+            # Wait for its snapshot before offering buttons we need to persist.
+            with exclusive("moodle"):
+                file_menu.show(bot, cfg, conn)
         elif request.name in {"page", "download"}:
             file_menu.select(bot, cfg, client, conn, request.data, request.message_id)
     except AuthError:
         bot.message(check.AUTH_HINT)
-    except TelegramError:
-        raise
     except (OSError, sqlite3.Error):
         bot.message("Could not access the laptop’s files or database. Check free space and permissions.")

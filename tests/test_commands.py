@@ -222,3 +222,39 @@ def test_send_failure_reports_laptop_save_and_allows_an_explicit_new_tap(env, mo
     dispatch(chat, env, tap)
     assert chat.files == [("L1.pdf", fake_body("L1.pdf"))]
     assert local.read_bytes() == b"my private notes"
+
+
+def test_files_acknowledges_then_waits_for_in_progress_scan(env, tmp_path, monkeypatch):
+    import fcntl
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    from utm_moodle import state
+
+    cfg, client, db = env
+    run_check(client, db, cfg)
+    chat = Chat()
+    waiting = threading.Event()
+    flock = fcntl.flock
+
+    def observe(fd, op):
+        if op == fcntl.LOCK_EX:
+            waiting.set()
+        flock(fd, op)
+
+    def request_files():
+        with closing(state.connect(tmp_path / "state.db")) as reader:
+            reader.execute("PRAGMA busy_timeout=1")
+            dispatch(chat, (cfg, client, reader), message("/files"))
+
+    monkeypatch.setattr(fcntl, "flock", observe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with state.exclusive("moodle"), db:
+            db.execute("UPDATE files SET filename='after-scan.pdf'")
+            task = pool.submit(request_files)
+            assert waiting.wait(5)
+            assert chat.messages == ["Looking up files…"]
+        task.result()
+    assert "after-scan.pdf" in chat.messages[-1]
+    assert state.get_meta(db, cfg.base_url, "telegram_files")
