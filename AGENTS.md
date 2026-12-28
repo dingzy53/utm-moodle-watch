@@ -42,12 +42,15 @@ and any call that logs a view or marks an activity complete.
 | `client.py` | HTTP and allowlist, token login, safe file URLs |
 | `scan.py` | `run_check`: fetches courses and diffs them against SQLite into a `Report` (files, activities, text edits, announcements, assignments, due-soon) |
 | `events.py` | Outbox: the scan records findings; `check` sends each to Telegram once and stamps it |
-| `notify.py` | Telegram HTML formatting and sending (send-only bot) |
+| `check.py` | Shared timer and phone check, alert delivery, retries and digests |
+| `notify.py`, `telegram.py` | Telegram formatting, setup and Bot API transport |
+| `commands.py`, `file_menu.py` | Chat authorization, command handling and file selection |
+| `listener.py`, `inbox.py` | Optional long-polling service and durable command queue |
 | `app.py` | Queries shared by the CLI and MCP (deadlines, assignments, files) |
 | `shapes.py` | JSON shapes shared by `--json` and MCP (ISO dates, `due_in_days`, `moodle_text`) |
 | `download.py` | Downloads, folder naming per OS, `tidy`, `dismiss` |
 | `state.py` | SQLite schema and ordered migrations (`PRAGMA user_version`) |
-| `schedule.py` | systemd user timer: install, presets, personal drop-in |
+| `schedule.py` | systemd user timer, schedule presets, personal drop-in and separate bot service |
 | `mute.py` | Local mute list |
 | `doctor.py` | Checks that read-only also holds for the agent |
 | `cli.py`, `mcp_server.py` | Entry points `utm-moodle` and `utm-moodle-mcp` |
