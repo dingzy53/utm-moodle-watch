@@ -124,17 +124,20 @@ class Bot:
             raise TelegramError()
         return updates
 
-    def message(self, text: str, *, keyboard: list | None = None, edit: int | None = None) -> None:
-        params = {"chat_id": self.chat_id, "text": text, "parse_mode": "HTML",
+    def message(self, text: str, *, keyboard: list | None = None, edit: int | None = None) -> int | None:
+        params = {"chat_id": self.chat_id, "text": text.replace(self._token, "[redacted]"),
+                  "parse_mode": "HTML",
                   "link_preview_options": {"is_disabled": True}}
         if keyboard is not None:
             params["reply_markup"] = {"inline_keyboard": keyboard}
         if edit is not None:
             params["message_id"] = edit
-        _tg(self._token, "editMessageText" if edit is not None else "sendMessage", params)
+        result = _tg(self._token, "editMessageText" if edit is not None else "sendMessage", params)["result"]
+        return result.get("message_id") if isinstance(result, dict) else None
 
     def answer(self, query_id: str, text: str) -> None:
         _tg(self._token, "answerCallbackQuery", {"callback_query_id": query_id, "text": text})
 
     def document(self, name: str, file: BinaryIO) -> None:
+        name = name.replace(self._token, "[redacted]")
         _tg(self._token, "sendDocument", {"chat_id": self.chat_id}, document=(name, file), timeout=90)
